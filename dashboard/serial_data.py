@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import random
+import re
+import subprocess
+import sys
 import threading
 import time
 
@@ -138,6 +141,75 @@ def generate_mock_scan() -> pd.DataFrame:
             }
         )
     return _enrich_dataframe(pd.DataFrame(rows))
+
+
+# ---------------------------------------------------------------------------
+# Laptop Wi-Fi scan (Windows, no ESP hardware needed)
+# ---------------------------------------------------------------------------
+def _normalize_auth(auth: str) -> str:
+    a = auth.upper()
+    if a.startswith("OPEN") or a == "NONE":
+        return "OPEN"
+    for name in ("WPA3", "WPA2", "WPA", "WEP"):
+        if name in a:
+            return name
+    return a or "UNKNOWN"
+
+
+def parse_netsh_networks(text: str) -> list[dict]:
+    """Parses `netsh wlan show networks mode=bssid` output into one record per BSSID."""
+    records: list[dict] = []
+    ssid, auth, rec = "", "UNKNOWN", None
+    for raw in text.splitlines():
+        key, sep, value = raw.strip().partition(":")
+        if not sep:
+            continue
+        key, value = key.strip().lower(), value.strip()
+        if re.fullmatch(r"ssid \d+", key):
+            ssid, auth, rec = value, "UNKNOWN", None
+        elif key == "authentication":
+            auth = value
+        elif re.fullmatch(r"bssid \d+", key):
+            rec = {"ssid": ssid, "bssid": value, "security": _normalize_auth(auth)}
+            records.append(rec)
+        elif rec is not None and key == "signal":
+            try:
+                # Windows reports signal quality in %; ~ dBm = quality / 2 - 100
+                rec["rssi"] = round(int(value.rstrip("%").strip()) / 2 - 100)
+            except ValueError:
+                pass
+        elif rec is not None and key == "channel":
+            try:
+                rec["channel"] = int(value)
+            except ValueError:
+                pass
+    return records
+
+
+def scan_laptop_wifi() -> tuple[pd.DataFrame, str | None]:
+    """Scans with the laptop's own Wi-Fi adapter. Returns (df, error_message)."""
+    if sys.platform != "win32":
+        return pd.DataFrame(), "Laptop scan works on Windows only."
+    try:
+        proc = subprocess.run(
+            ["netsh", "wlan", "show", "networks", "mode=bssid"],
+            capture_output=True,
+            text=True,
+            errors="ignore",
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return pd.DataFrame(), f"Could not run netsh: {exc}"
+
+    out = proc.stdout or ""
+    df, _ = _build_scan(parse_netsh_networks(out))  # channels above 14 (5 GHz) are dropped
+    if df.empty:
+        hint = " ".join(out.split())[:200] or "no output"
+        return df, (
+            "No 2.4 GHz networks found. Check that Wi-Fi is on and Windows location "
+            f"access is allowed. Windows said: {hint}"
+        )
+    return df, None
 
 
 # ---------------------------------------------------------------------------

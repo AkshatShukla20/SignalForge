@@ -1,7 +1,6 @@
 from datetime import datetime, timedelta
 
 import pandas as pd
-import plotly.express as px
 import streamlit as st
 
 from serial_data import (
@@ -10,17 +9,36 @@ from serial_data import (
     generate_mock_scan,
     list_serial_ports,
     recommend_channel,
+    scan_laptop_wifi,
+)
+from visuals import (
+    CSS,
+    ap_color,
+    channel_load_figure,
+    rssi_history_figure,
+    security_figure,
+    signal_quality,
+    spectrum_figure,
+    status_pill,
 )
 
 HISTORY_WINDOW = timedelta(minutes=10)
+SRC_MOCK = "Simulated data"
+SRC_LAPTOP = "This laptop's Wi-Fi (Windows)"
+SRC_SERIAL = "ESP scanner (USB serial)"
+CHART_CONFIG = {"displayModeBar": False}
 
 st.set_page_config(
     page_title="SignalForge — 2.4 GHz Spectrum Analyzer",
     page_icon="📡",
     layout="wide",
 )
-
-st.title("📡 SignalForge — 2.4 GHz Wi-Fi Spectrum & Telemetry Dashboard")
+st.markdown(CSS, unsafe_allow_html=True)
+st.markdown(
+    '<p class="sf-title">SignalForge</p>'
+    '<p class="sf-sub">2.4 GHz Wi-Fi spectrum and telemetry dashboard</p>',
+    unsafe_allow_html=True,
+)
 
 
 @st.cache_resource
@@ -38,8 +56,10 @@ if "scan_count" not in st.session_state:
     st.session_state.scan_count = 0
 if "rssi_history" not in st.session_state:
     st.session_state.rssi_history = []
-if "last_mode_mock" not in st.session_state:
-    st.session_state.last_mode_mock = None
+if "last_source" not in st.session_state:
+    st.session_state.last_source = None
+if "laptop_error" not in st.session_state:
+    st.session_state.laptop_error = None
 
 
 def clear_data() -> None:
@@ -50,16 +70,20 @@ def clear_data() -> None:
 
 # --- Sidebar Controls ---
 with st.sidebar:
-    st.header("Telemetry Source")
-    use_mock = st.checkbox("Use Mock Mode (Offline Test)", value=True)
+    st.header("Telemetry source")
+    source = st.radio("Data source", [SRC_MOCK, SRC_LAPTOP, SRC_SERIAL], label_visibility="collapsed")
+    use_mock = source == SRC_MOCK
+    use_laptop = source == SRC_LAPTOP
+    use_serial = source == SRC_SERIAL
 
-    selected_port = st.selectbox("Hardware COM Port", list_serial_ports(), disabled=use_mock)
-    baudrate = st.selectbox("Baud Rate", [115200, 9600], index=0, disabled=use_mock)
-    refresh_sec = st.slider("Refresh Interval (sec)", 1.0, 5.0, 2.0, 0.5)
-    auto_stream = st.toggle("Live Stream", value=True)
+    selected_port = st.selectbox("Hardware COM port", list_serial_ports(), disabled=not use_serial)
+    baudrate = st.selectbox("Baud rate", [115200, 9600], index=0, disabled=not use_serial)
+    refresh_sec = st.slider("Refresh interval (sec)", 1.0, 5.0, 2.0, 0.5)
+    auto_stream = st.toggle("Live stream", value=True)
+    use_3d = st.toggle("3D charts", value=True)
     refresh_now = st.button("Refresh now", disabled=auto_stream)
 
-    if not use_mock:
+    if use_serial:
         col1, col2 = st.columns(2)
         with col1:
             if st.button("Connect"):
@@ -68,26 +92,22 @@ with st.sidebar:
                 if ok:
                     st.success(msg)
                 else:
-                    st.error(f"Port Error: {msg}")
+                    st.error(f"Port error: {msg}")
         with col2:
             if st.button("Disconnect"):
                 reader.close()
                 clear_data()
                 st.info("Disconnected")
-        if reader.is_open:
-            st.caption(f"Connected: {reader.port} @ {reader.baudrate}")
-        else:
-            st.caption("Not connected")
 
     st.markdown("---")
-    if st.button("Clear RSSI History"):
+    if st.button("Clear RSSI history"):
         st.session_state.rssi_history = []
 
-# Switching between mock and hardware: close the port and drop the other source's data.
-if st.session_state.last_mode_mock is not None and st.session_state.last_mode_mock != use_mock:
+# Switching source: close the serial port and drop the previous source's data.
+if st.session_state.last_source is not None and st.session_state.last_source != source:
     reader.close()
     clear_data()
-st.session_state.last_mode_mock = use_mock
+st.session_state.last_source = source
 
 
 # --- Data Acquisition ---
@@ -106,6 +126,8 @@ def record_history(df: pd.DataFrame) -> None:
 def acquire() -> None:
     if use_mock:
         df = generate_mock_scan()
+    elif use_laptop:
+        df, st.session_state.laptop_error = scan_laptop_wifi()
     else:
         df = reader.read_latest_scan()
     if df.empty:
@@ -121,132 +143,160 @@ if refresh_now and not auto_stream:
     acquire()
 
 
+def connection_pill() -> str:
+    if use_mock:
+        return status_pill("sf-live", "Simulated data")
+    if use_laptop:
+        if st.session_state.laptop_error:
+            return status_pill("sf-off", "Laptop Wi-Fi scan failed")
+        if st.session_state.scan_count:
+            return status_pill("sf-live", "Live: this laptop's Wi-Fi scan")
+        return status_pill("sf-warn", "Scanning with laptop Wi-Fi")
+    if reader.is_open:
+        if reader.diagnostics()["scans"]:
+            return status_pill("sf-live", f"Live on {reader.port} at {reader.baudrate} baud")
+        return status_pill("sf-warn", f"Connected to {reader.port}, waiting for data")
+    return status_pill("sf-off", "Disconnected")
+
+
 # --- Dashboard Visuals ---
 def live_view() -> None:
     if auto_stream:
         acquire()
 
     df = st.session_state.latest_df
+    st.markdown(connection_pill(), unsafe_allow_html=True)
 
-    if use_mock:
-        st.caption("Source: Synthetic Mock Telemetry (uncheck 'Use Mock Mode' in the sidebar for live hardware)")
-    else:
+    if use_laptop:
+        if st.session_state.laptop_error:
+            st.error(st.session_state.laptop_error)
+        else:
+            st.caption(
+                "Showing 2.4 GHz networks heard by this laptop. 5 GHz networks are not "
+                "included. Windows refreshes its scan list every so often, so values may "
+                "update slowly."
+            )
+
+    if use_serial:
         diag = reader.diagnostics()
         if reader.error:
             st.error(reader.error)
         elif not reader.is_open:
-            st.warning("Hardware mode active — select your COM port in the sidebar and click Connect.")
-        else:
-            st.caption(f"Source: Live Serial ({reader.port}) | Scans received: {diag['scans']}")
+            st.warning("Hardware mode is on. Pick your COM port in the sidebar and click Connect.")
         if diag["problem"]:
             st.warning(diag["problem"])
 
     if df.empty:
-        if use_mock or reader.is_open:
-            st.info("Waiting for the first scan — turn on Live Stream or press Refresh now.")
-        if not use_mock:
+        if use_mock or use_laptop or reader.is_open:
+            st.info("Waiting for the first scan. Turn on Live stream or press Refresh now.")
+        if use_serial:
             with st.expander("Serial diagnostics"):
                 st.json(reader.diagnostics())
         return
 
     cong = channel_congestion(df)
-
-    # 1. Top KPI Metric Cards
-    m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("Detected APs", len(df))
-
-    top = df.iloc[0]
-    m2.metric("Strongest RSSI", f"{top['rssi']} dBm", top["ssid"], delta_color="off")
-
-    busiest = cong.loc[cong["congestion"].idxmax()]
-    m3.metric(
-        "Most Congested Channel",
-        f"Ch {int(busiest['channel'])}",
-        f"{int(busiest['ap_count'])} APs on channel",
-        delta_color="off",
-    )
-
     rec = recommend_channel(cong)
-    rec_row = cong[cong["channel"] == rec].iloc[0]
-    m4.metric(
-        "Suggested Channel",
-        f"Ch {rec}",
-        f"load {rec_row['congestion']:.1f} (best of 1/6/11)",
-        delta_color="off",
-    )
 
-    open_nets = int((df["security"] == "OPEN").sum())
-    m5.metric("Open / Unsecured APs", open_nets)
+    # 1. KPI strip
+    with st.container(border=True):
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Networks in range", len(df))
 
-    st.markdown("---")
+        top = df.iloc[0]
+        m2.metric("Strongest signal", f"{top['rssi']} dBm", top["ssid"], delta_color="off")
 
-    # 2. Channel Congestion & Security Split Charts
-    chart_left, chart_right = st.columns([3, 2])
-
-    with chart_left:
-        st.subheader("2.4 GHz Channel Congestion (Channels 1–13)")
-        fig_ch = px.bar(
-            cong,
-            x="channel",
-            y="congestion",
-            color="congestion",
-            color_continuous_scale="Turbo",
-            hover_data={"ap_count": True},
-            labels={
-                "channel": "Wi-Fi Channel",
-                "congestion": "Congestion Score",
-                "ap_count": "APs on channel",
-            },
+        busiest = cong.loc[cong["congestion"].idxmax()]
+        m3.metric(
+            "Most congested channel",
+            f"Ch {int(busiest['channel'])}",
+            f"{int(busiest['ap_count'])} APs on it",
+            delta_color="off",
         )
-        fig_ch.update_xaxes(dtick=1)
-        st.plotly_chart(fig_ch)
+
+        rec_row = cong[cong["channel"] == rec].iloc[0]
+        m4.metric(
+            "Suggested channel",
+            f"Ch {rec}",
+            f"load {rec_row['congestion']:.1f}, best of 1/6/11",
+            delta_color="off",
+        )
+
+        m5.metric("Open networks", int((df["security"] == "OPEN").sum()))
+
+    # 2. Spectrum (hero)
+    with st.container(border=True):
+        st.subheader("Spectrum")
+        st.plotly_chart(spectrum_figure(df, rec), theme=None, config=CHART_CONFIG)
         st.caption(
-            "Score weights each AP by signal strength and spreads it onto overlapping "
-            "neighbour channels, so channel 6 traffic also loads channels 4–8."
+            "Each curve is one access point. Height is signal strength and width is the "
+            "22 MHz it occupies, so curves that overlap interfere with each other."
         )
 
-    with chart_right:
-        st.subheader("Encryption / Security Split")
+    # 3. Channel load and security split
+    left, right = st.columns([3, 2])
+    with left, st.container(border=True):
+        st.subheader("Channel load")
+        st.plotly_chart(channel_load_figure(cong, rec, three_d=use_3d), theme=None, config=CHART_CONFIG)
+        st.caption(
+            "Each AP is weighted by signal strength and spread onto neighbouring "
+            "channels. The highlighted bar is the suggested channel; numbers show AP counts."
+        )
+    with right, st.container(border=True):
+        st.subheader("Security")
         sec_counts = df["security"].value_counts().reset_index()
         sec_counts.columns = ["security", "count"]
-        fig_sec = px.pie(sec_counts, names="security", values="count", hole=0.45)
-        st.plotly_chart(fig_sec)
+        st.plotly_chart(security_figure(sec_counts, three_d=use_3d), theme=None, config=CHART_CONFIG)
 
-    # 3. Live RSSI Time-Series Tracker (per BSSID, so mesh nodes and hidden APs stay separate)
-    st.subheader("Live RSSI Signal Strength Tracker")
-    labels = dict(zip(df["bssid"], df["label"]))
-    options = sorted(labels, key=lambda b: labels[b])
-    selected_bssid = st.selectbox(
-        "Select access point to track",
-        options,
-        format_func=lambda b: labels.get(b, b),
-        key="track_bssid",
-    )
-
-    if st.session_state.rssi_history:
+    # 4. RSSI tracker, per BSSID so mesh nodes and hidden APs stay separate
+    with st.container(border=True):
+        st.subheader("Signal over time")
+        labels = dict(zip(df["bssid"], df["label"]))
+        options = sorted(labels, key=lambda b: labels[b])
+        selected_bssid = st.selectbox(
+            "Access point to track",
+            options,
+            format_func=lambda b: labels.get(b, b),
+            key="track_bssid",
+        )
         hist_df = pd.DataFrame(st.session_state.rssi_history)
-        target_hist = hist_df[hist_df["bssid"] == selected_bssid]
+        target_hist = (
+            hist_df[hist_df["bssid"] == selected_bssid] if not hist_df.empty else hist_df
+        )
         if len(target_hist) > 1:
-            fig_rssi = px.line(
-                target_hist,
-                x="time",
-                y="rssi",
-                markers=True,
-                labels={"time": "Time", "rssi": "Signal Strength (dBm)"},
-                range_y=[-100, -25],
+            st.plotly_chart(
+                rssi_history_figure(target_hist, ap_color(selected_bssid)),
+                theme=None,
+                config=CHART_CONFIG,
             )
-            st.plotly_chart(fig_rssi)
         else:
             st.caption("Collecting samples for this access point…")
 
-    # 4. Live Access Point Telemetry Table
-    st.subheader("Live Access Point Telemetry")
+    # 5. Access point table
+    st.subheader("Access points")
+    table = df.assign(
+        strength=df["rssi"] + 100,
+        quality=df["rssi"].map(signal_quality),
+    )
     st.dataframe(
-        df[["ssid", "bssid", "rssi", "channel", "security", "estimated_distance_m"]],
+        table[
+            ["ssid", "bssid", "channel", "security", "rssi", "strength", "quality", "estimated_distance_m"]
+        ],
         hide_index=True,
+        column_config={
+            "ssid": "Network",
+            "bssid": "BSSID",
+            "channel": st.column_config.NumberColumn("Ch", format="%d"),
+            "security": "Security",
+            "rssi": st.column_config.NumberColumn("dBm", format="%d"),
+            "strength": st.column_config.ProgressColumn(
+                "Signal", min_value=0, max_value=70, format="%d dB"
+            ),
+            "quality": "Quality",
+            "estimated_distance_m": st.column_config.NumberColumn("Est. distance (m)", format="%.1f"),
+        },
     )
 
-    if not use_mock:
+    if use_serial:
         with st.expander("Serial diagnostics"):
             st.json(reader.diagnostics())
 
